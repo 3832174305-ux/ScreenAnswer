@@ -9,7 +9,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="24dp">
+        android:padding="20dp">
 
         <TextView
             android:layout_width="wrap_content"
@@ -23,7 +23,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="纯离线截屏 · OCR 识题 · 本地题库匹配"
+            android:text="本地 OCR · 规则快匹配 · 本地 LLM 思考兜底"
             android:textColor="#777777"
             android:textSize="14sp" />
 
@@ -31,7 +31,7 @@
             android:id="@+id/tv_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="18dp"
             android:background="#FFFFFF"
             android:lineSpacingExtra="4dp"
             android:padding="16dp"
@@ -42,30 +42,10 @@
             android:id="@+id/btn_start"
             android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:layout_marginTop="22dp"
+            android:layout_marginTop="18dp"
             android:backgroundTint="#E53935"
             android:text="启动悬浮球（授权屏幕共享）"
             android:textColor="#FFFFFF"
-            android:textSize="16sp" />
-
-        <Button
-            android:id="@+id/btn_gallery"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="12dp"
-            android:backgroundTint="#FFFFFF"
-            android:text="从相册选择截图查题"
-            android:textColor="#222222"
-            android:textSize="16sp" />
-
-        <Button
-            android:id="@+id/btn_paste"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="12dp"
-            android:backgroundTint="#FFFFFF"
-            android:text="粘贴文字查题"
-            android:textColor="#222222"
             android:textSize="16sp" />
 
         <Button
@@ -73,26 +53,140 @@
             android:layout_width="match_parent"
             android:layout_height="52dp"
             android:layout_marginTop="12dp"
-            android:backgroundTint="#FFFFFF"
-            android:text="导入 CSV 题库"
-            android:textColor="#222222"
+            android:backgroundTint="#137333"
+            android:text="导入题库（CSV / TXT）"
+            android:textColor="#FFFFFF"
             android:textSize="16sp" />
 
+        <Button
+            android:id="@+id/btn_clear"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="清空题库"
+            android:textColor="#C5221F"
+            android:textSize="15sp" />
+
         <TextView
+            android:id="@+id/tv_model"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="26dp"
-            android:lineSpacingExtra="5dp"
-            android:text="使用步骤：\n1. 授予悬浮窗权限与通知权限\n2. 点击“启动悬浮球”，在系统弹窗中允许屏幕共享\n3. 切换到其他 App，点击右侧红色“题”悬浮球\n4. 识别完成后查看答案；可点“修改答案”永久更正\n\nCSV 格式：题型|题干|A|B|C|D|E|答案\n题型支持：单选 / 多选 / 填空"
-            android:textColor="#888888"
+            android:layout_marginTop="14dp"
+            android:background="#FFFFFF"
+            android:lineSpacingExtra="4dp"
+            android:padding="14dp"
+            android:textColor="#555555"
             android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btn_model_import"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="导入本地模型（GGUF）"
+            android:textColor="#222222"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_model_download"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="从 GitHub Release / HTTPS 下载模型"
+            android:textColor="#222222"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_model_delete"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="删除本地模型"
+            android:textColor="#C5221F"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_api_settings"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="设置（可选 OpenAI 兼容 API，默认关闭）"
+            android:textColor="#222222"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_gallery"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="从相册选择截图查题"
+            android:textColor="#222222"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/btn_paste"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#FFFFFF"
+            android:text="粘贴文字查题"
+            android:textColor="#222222"
+            android:textSize="15sp" />
+
+        <EditText
+            android:id="@+id/et_search"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="18dp"
+            android:background="#FFFFFF"
+            android:hint="搜索题干 / 答案"
+            android:paddingLeft="16dp"
+            android:paddingRight="16dp"
+            android:singleLine="true"
+            android:textColor="#111111"
+            android:textColorHint="#AAAAAA"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tv_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center"
+            android:lineSpacingExtra="4dp"
+            android:padding="24dp"
+            android:text="题库为空\n请先导入 CSV 或 TXT 题库文件"
+            android:textColor="#888888"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:id="@+id/list_container"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="22dp"
+            android:lineSpacingExtra="4dp"
+            android:text="题库格式：题型|题干|A|B|C|D|E|答案\n题型支持：单选 / 多选 / 填空\n单选题、多选题需填写选项与答案字母；填空题答案直接写文字"
+            android:textColor="#999999"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
             android:gravity="center"
-            android:text="无需网络 · 不申请 INTERNET 权限"
+            android:text="默认离线 · 网络仅用于下载模型或手动开启 API"
             android:textColor="#AAAAAA"
             android:textSize="12sp" />
     </LinearLayout>
