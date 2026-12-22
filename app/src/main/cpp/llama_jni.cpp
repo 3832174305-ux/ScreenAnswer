@@ -1,15 +1,19 @@
 #include <jni.h>
 #include <llama.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
-std::mutex g_mutex;
+std::mutex g_mutex;          // serializes load / generate / unload
+std::mutex g_state_mutex;    // protects the path snapshot only, never blocks inference
 llama_model *g_model = nullptr;
 std::string g_model_path;
+std::string g_loaded_path;   // readable without waiting for a running generation
 std::atomic<bool> g_cancel{false};
 
 void throw_java(JNIEnv *env, const char *message) {
@@ -30,6 +34,14 @@ void unload_model() {
         g_model = nullptr;
     }
     g_model_path.clear();
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_loaded_path.clear();
+}
+
+int thread_count() {
+    const unsigned int cores = std::thread::hardware_concurrency();
+    if (cores == 0) return 4;
+    return static_cast<int>(std::min<unsigned int>(6, std::max<unsigned int>(2, cores)));
 }
 } // namespace
 
@@ -55,7 +67,17 @@ Java_com_example_screenanswer_LlamaEngine_nativeLoad(
         return JNI_FALSE;
     }
     g_model_path = model_path;
+    {
+        std::lock_guard<std::mutex> state_lock(g_state_mutex);
+        g_loaded_path = model_path;
+    }
     return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_screenanswer_LlamaEngine_nativeLoadedPath(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return env->NewStringUTF(g_loaded_path.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -100,8 +122,8 @@ Java_com_example_screenanswer_LlamaEngine_nativeGenerate(
     context_params.n_ctx = 2048;
     context_params.n_batch = 2048;
     context_params.n_ubatch = 512;
-    context_params.n_threads = 4;
-    context_params.n_threads_batch = 4;
+    context_params.n_threads = thread_count();
+    context_params.n_threads_batch = thread_count();
     llama_context *context = llama_init_from_model(g_model, context_params);
     if (context == nullptr) {
         throw_java(env, "创建推理上下文失败，可能是内存不足");

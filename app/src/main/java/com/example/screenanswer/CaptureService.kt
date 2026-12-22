@@ -7,8 +7,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -88,6 +90,23 @@ class CaptureService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
+    /** Model management asks the service to drop the native model before switching/deleting files. */
+    private val modelReleaseReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val handler = captureHandler ?: return
+            handler.post {
+                activeRequestId = ""
+                answerEngine.releaseModel()
+                main.post {
+                    finishBusy()
+                    if (panelShown) {
+                        showPanelMessage("模型已更新", "新的本地模型将在下次查题时按需加载")
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -96,6 +115,12 @@ class CaptureService : Service() {
         answerEngine = AnswerEngine(this, bank)
         captureThread = HandlerThread("screen-capture").also { it.start() }
         captureHandler = Handler(captureThread!!.looper)
+        val filter = IntentFilter(ACTION_RELEASE_MODEL)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(modelReleaseReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(modelReleaseReceiver, filter)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -152,6 +177,7 @@ class CaptureService : Service() {
     override fun onDestroy() {
         destroyed = true
         activeRequestId = ""
+        runCatching { unregisterReceiver(modelReleaseReceiver) }
         answerEngine.close()
         main.removeCallbacksAndMessages(null)
         awaitingFrame = false
@@ -870,9 +896,9 @@ class CaptureService : Service() {
 
             MatchStatus.UNCERTAIN -> {
                 panelAnswer?.text = "匹配不确定"
-                val candidates = result.candidates.map { candidate ->
-                    "#${candidate.number} ${candidate.question.question.take(60)}\n得分 ${(candidate.score * 100).toInt()}%"
-                }.joinToString("\n\n")
+                val candidates = result.candidates.take(2).joinToString("\n\n") { candidate ->
+                    AnswerFormat.candidateBlock(candidate, result.screenOptions)
+                }
                 panelAnalysis?.text = buildString {
                     append(candidates.ifBlank { "暂无候选" })
                     if (result.detail.isNotBlank()) {
@@ -1070,6 +1096,7 @@ class CaptureService : Service() {
 
     companion object {
         const val ACTION_START = "com.example.screenanswer.action.START"
+        const val ACTION_RELEASE_MODEL = "com.example.screenanswer.action.RELEASE_MODEL"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_DATA = "extra_data"
         private const val CHANNEL_ID = "screen_capture"

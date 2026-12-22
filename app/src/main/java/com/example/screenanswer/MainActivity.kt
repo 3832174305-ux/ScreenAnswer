@@ -33,7 +33,6 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
@@ -45,7 +44,6 @@ class MainActivity : Activity() {
     private lateinit var answerEngine: AnswerEngine
     private lateinit var modelManager: ModelManager
     private lateinit var appSettings: AppSettings
-    private val modelExecutor = Executors.newSingleThreadExecutor()
     private var recognizer: TextRecognizer? = null
     private var queryDialog: AlertDialog? = null
     @Volatile private var activeQueryRequestId = ""
@@ -68,9 +66,9 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.btn_clear).setOnClickListener { confirmClear() }
         findViewById<Button>(R.id.btn_gallery).setOnClickListener { pickImage() }
         findViewById<Button>(R.id.btn_paste).setOnClickListener { showPasteDialog() }
-        findViewById<Button>(R.id.btn_model_import).setOnClickListener { pickModel() }
-        findViewById<Button>(R.id.btn_model_download).setOnClickListener { showModelDownloadDialog() }
-        findViewById<Button>(R.id.btn_model_delete).setOnClickListener { deleteModel() }
+        findViewById<Button>(R.id.btn_model_manage).setOnClickListener {
+            startActivity(Intent(this, ModelManagerActivity::class.java))
+        }
         findViewById<Button>(R.id.btn_api_settings).setOnClickListener { showApiSettings() }
         renderModelStatus()
 
@@ -99,7 +97,6 @@ class MainActivity : Activity() {
         queryDialog?.dismiss()
         queryDialog = null
         answerEngine.close()
-        modelExecutor.shutdownNow()
         recognizer?.close()
         recognizer = null
         super.onDestroy()
@@ -109,96 +106,22 @@ class MainActivity : Activity() {
         recognizer ?: TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
             .also { recognizer = it }
 
+    override fun onResume() {
+        super.onResume()
+        renderModelStatus()
+    }
+
     private fun renderModelStatus() {
-        findViewById<TextView>(R.id.tv_model).text = modelManager.modelStatus() +
-            "\n建议内存：1.5B Q4 至少 3GB，4GB 以上更稳妥。"
-    }
-
-    private fun pickModel() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
+        val mode = if (appSettings.perfMode) {
+            "性能模式：开启（模型常驻内存）"
+        } else {
+            "按需加载：规则未命中时加载，闲置 90 秒自动释放"
         }
-        startActivityForResult(Intent.createChooser(intent, "选择 GGUF 模型"), REQUEST_MODEL)
-    }
-
-    private fun showModelDownloadDialog() {
-        val input = EditText(this).apply {
-            setText(ModelManager.DEFAULT_MODEL_URL)
-            setSelection(text.length)
-            hint = "https://.../model.gguf"
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        findViewById<TextView>(R.id.tv_model).text = buildString {
+            append(modelManager.modelStatus())
+            append("\n").append(mode)
+            append("\n建议内存：1.5B Q4 至少 3GB，4GB 以上更稳妥。")
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(TextView(this@MainActivity).apply {
-                text = "默认 Qwen2.5-1.5B-Instruct Q4_K_M，约 1.04GB。下载只在此手动操作后发起。"
-                setTextSize(12f)
-                setPadding(0, 0, 0, dp(8))
-            })
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("下载本地模型")
-            .setView(box)
-            .setPositiveButton("开始下载") { _, _ ->
-                val url = input.text.toString()
-                findViewById<TextView>(R.id.tv_model).text = "准备下载模型…"
-                modelExecutor.execute {
-                    try {
-                        val file = modelManager.downloadModel(url) { downloaded, total ->
-                            runOnUiThread {
-                                val progress = if (total > 0) {
-                                    "${(downloaded * 100 / total).toInt()}%"
-                                } else {
-                                    ModelManager.formatSize(downloaded)
-                                }
-                                findViewById<TextView>(R.id.tv_model).text = "模型下载中：$progress"
-                            }
-                        }
-                        runOnUiThread {
-                            renderModelStatus()
-                            toast("模型已导入：${file.name}")
-                        }
-                    } catch (error: Exception) {
-                        runOnUiThread {
-                            renderModelStatus()
-                            toast(error.message ?: "模型下载失败")
-                        }
-                    }
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun importModel(uri: Uri) {
-        val name = queryDisplayName(uri) ?: "local-model.gguf"
-        modelExecutor.execute {
-            try {
-                val file = modelManager.importModel(uri, name)
-                runOnUiThread {
-                    renderModelStatus()
-                    toast("模型已导入：${file.name}")
-                }
-            } catch (error: Exception) {
-                runOnUiThread { toast(error.message ?: "模型导入失败") }
-            }
-        }
-    }
-
-    private fun deleteModel() {
-        if (modelManager.selectedModel() == null) return
-        AlertDialog.Builder(this)
-            .setTitle("删除本地模型")
-            .setMessage("只删除模型文件，不影响题库和修改过的答案。")
-            .setPositiveButton("删除") { _, _ ->
-                modelManager.clearSelectedModel()
-                renderModelStatus()
-            }
-            .setNegativeButton("取消", null)
-            .show()
     }
 
     private fun showApiSettings() {
@@ -454,12 +377,6 @@ class MainActivity : Activity() {
                     importFile(data.data!!)
                 }
             }
-
-            REQUEST_MODEL -> {
-                if (resultCode == RESULT_OK && data?.data != null) {
-                    importModel(data.data!!)
-                }
-            }
         }
     }
 
@@ -631,19 +548,13 @@ class MainActivity : Activity() {
 
         if (analysis.status == MatchStatus.UNCERTAIN) {
             body.addView(TextView(this).apply {
-                text = "匹配不确定，请核对以下候选："
+                text = "匹配不确定，请核对以下候选题（含原选项与原答案）："
                 textSize = 15f
                 setTextColor(Color.parseColor("#C5221F"))
-                setPadding(0, 0, 0, dp(8))
+                setPadding(0, 0, 0, dp(4))
             })
-            analysis.candidates.forEach { candidate ->
-                body.addView(TextView(this).apply {
-                    text = "#${candidate.number} ${candidate.question.question}\n得分 ${(candidate.score * 100).toInt()}%"
-                    textSize = 14f
-                    setTextColor(Color.parseColor("#444444"))
-                    setLineSpacing(dp(3).toFloat(), 1f)
-                    setPadding(0, dp(6), 0, dp(6))
-                })
+            analysis.candidates.take(2).forEach { candidate ->
+                body.addView(candidateView(candidate, analysis.screenOptions))
             }
             if (analysis.detail.isNotBlank()) {
                 body.addView(TextView(this).apply {
@@ -702,6 +613,20 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun candidateView(candidate: Candidate, screenOptions: Map<String, String>): TextView =
+        TextView(this).apply {
+            text = AnswerFormat.candidateBlock(candidate, screenOptions)
+            textSize = 13f
+            setTextColor(Color.parseColor("#333333"))
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setBackgroundColor(Color.parseColor("#F5F6F8"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
     private fun scroll(child: LinearLayout): ScrollView = ScrollView(this).apply {
         addView(child)
     }
@@ -729,6 +654,5 @@ class MainActivity : Activity() {
         private const val REQUEST_PROJECTION = 10
         private const val REQUEST_GALLERY = 11
         private const val REQUEST_IMPORT = 12
-        private const val REQUEST_MODEL = 13
     }
 }

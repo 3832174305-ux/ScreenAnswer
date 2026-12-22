@@ -25,6 +25,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ModelManagerActivity"
+            android:exported="false"
+            android:label="本地模型管理"
+            android:parentActivityName=".MainActivity" />
+
         <service
             android:name=".CaptureService"
             android:exported="false"

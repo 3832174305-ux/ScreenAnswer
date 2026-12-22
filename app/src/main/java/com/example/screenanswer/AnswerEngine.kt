@@ -3,13 +3,17 @@ package com.example.screenanswer
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
@@ -25,11 +29,13 @@ class AnswerEngine(context: Context, private val bank: QuestionBank) {
     private val main = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
     private val inferenceExecutor = Executors.newCachedThreadPool()
+    private val idleExecutor = Executors.newSingleThreadScheduledExecutor()
     private val local: LlamaEngine? by lazy {
         runCatching { LlamaEngine() }.getOrNull()
     }
     @Volatile private var activeRequest: String? = null
     @Volatile private var activeFuture: Future<*>? = null
+    @Volatile private var idleTask: ScheduledFuture<*>? = null
 
     fun analyze(ocrText: String, callback: Callback): String {
         val requestId = UUID.randomUUID().toString().substring(0, 8)
@@ -48,11 +54,19 @@ class AnswerEngine(context: Context, private val bank: QuestionBank) {
         local?.cancel()
     }
 
-    fun close() {
+    /** Frees the native model right away so its file can be switched or deleted. */
+    fun releaseModel() {
         cancel()
+        idleTask?.cancel(false)
+        idleTask = null
+        runCatching { local?.close() }
+    }
+
+    fun close() {
+        releaseModel()
         executor.shutdownNow()
         inferenceExecutor.shutdownNow()
-        local?.close()
+        idleExecutor.shutdownNow()
     }
 
     private fun isActive(requestId: String): Boolean = activeRequest == requestId
@@ -72,90 +86,154 @@ class AnswerEngine(context: Context, private val bank: QuestionBank) {
     }
 
     private fun process(requestId: String, ocrText: String, callback: Callback) {
-        var rule = try {
-            bank.reload()
-            bank.analyze(ocrText)
-        } catch (error: Exception) {
-            AnalysisResult(MatchStatus.NONE, detail = "题库读取失败")
-        }
-        if (rule.status == MatchStatus.CONFIDENT || rule.status == MatchStatus.EMPTY) {
-            finish(requestId, callback, rule)
-            return
-        }
-
-        val retrieval = bank.retrieve(ocrText, 12)
-        val model = models.selectedModel()
-        var localFailed = false
-        var failureReason = ""
-
-        if (model != null && local != null) {
-            stage(requestId, callback, "思考中…")
-            try {
-                val prompt = buildPrompt(retrieval)
-                val raw = withTimeout { local!!.generate(model, prompt, 256) }
-                when (val outcome = parseModelAnswer(raw, retrieval, "本地模型")) {
-                    is ModelOutcome.Matched -> {
-                        finish(requestId, callback, outcome.result.copy(debug = rule.debug))
-                        return
-                    }
-                    ModelOutcome.NotMatched -> {
-                        finish(requestId, callback, fallback(rule, retrieval, "本地模型判断题库没有可靠答案"))
-                        return
-                    }
-                }
-            } catch (error: Exception) {
-                localFailed = true
-                failureReason = error.message ?: "本地推理失败"
-                local?.cancel()
+        var rule = AnalysisResult(MatchStatus.NONE, detail = "题库读取失败")
+        var retrieval: Retrieval? = null
+        try {
+            rule = try {
+                bank.reload()
+                bank.analyze(ocrText)
             } catch (error: Throwable) {
+                AnalysisResult(MatchStatus.NONE, detail = "题库读取失败")
+            }
+            if (rule.status == MatchStatus.CONFIDENT || rule.status == MatchStatus.EMPTY) {
+                finish(requestId, callback, rule)
+                return
+            }
+
+            val retrieved = try {
+                bank.retrieve(ocrText, 12)
+            } catch (error: Throwable) {
+                Retrieval(ocrText, emptyMap(), emptyList())
+            }
+            retrieval = retrieved
+            val model = models.selectedModel()
+            var localFailed = false
+            var failureReason = ""
+
+            if (model != null && local != null) {
+                val engine = local!!
+                val coldStart = engine.loadedPath() != model.absolutePath
+                stage(
+                    requestId,
+                    callback,
+                    if (coldStart) "加载本地模型…（首次加载较慢，请稍候）" else "思考中…"
+                )
+                var ticker: Runnable? = null
+                try {
+                    ticker = startStageTicker(
+                        requestId,
+                        if (coldStart) "加载或推理中" else "思考中",
+                        callback
+                    )
+                    val prompt = buildPrompt(retrieved)
+                    val raw = withTimeout(
+                        if (coldStart) COLD_TIMEOUT_SECONDS else WARM_TIMEOUT_SECONDS
+                    ) { engine.generate(model, prompt, 256) }
+                    when (val outcome = parseModelAnswer(raw, retrieved, "本地模型")) {
+                        is ModelOutcome.Matched -> {
+                            finish(requestId, callback, outcome.result.copy(debug = rule.debug))
+                            return
+                        }
+                        ModelOutcome.NotMatched -> {
+                            finish(requestId, callback, fallback(rule, retrieved, "本地模型判断题库没有可靠答案"))
+                            return
+                        }
+                    }
+                } catch (error: Throwable) {
+                    localFailed = true
+                    if (error is OutOfMemoryError) {
+                        failureReason = "本地模型内存不足，已卸载"
+                        releaseLocalModel()
+                    } else {
+                        failureReason = error.message ?: "本地推理失败"
+                    }
+                } finally {
+                    ticker?.let { main.removeCallbacks(it) }
+                }
+            } else if (model == null) {
+                localFailed = true
+                failureReason = "未选择本地模型"
+            } else {
                 localFailed = true
                 failureReason = "本地推理库不可用"
-                local?.cancel()
             }
-        } else if (model == null) {
-            localFailed = true
-            failureReason = "未导入本地模型"
-        } else {
-            localFailed = true
-            failureReason = "本地推理库不可用"
-        }
 
-        if (!isActive(requestId)) return
-        if (localFailed && settings.apiEnabled && settings.apiBaseUrl.isNotBlank()) {
-            stage(requestId, callback, "API 请求中…")
-            try {
-                val raw = withTimeout { requestApi(buildPrompt(retrieval)) }
-                when (val outcome = parseModelAnswer(raw, retrieval, "API")) {
-                    is ModelOutcome.Matched -> {
-                        finish(requestId, callback, outcome.result.copy(debug = rule.debug))
-                        return
+            if (!isActive(requestId)) return
+            if (localFailed && settings.apiEnabled && settings.apiBaseUrl.isNotBlank()) {
+                stage(requestId, callback, "API 请求中…")
+                try {
+                    val raw = withTimeout(API_TIMEOUT_SECONDS) { requestApi(buildPrompt(retrieved)) }
+                    when (val outcome = parseModelAnswer(raw, retrieved, "API")) {
+                        is ModelOutcome.Matched -> {
+                            finish(requestId, callback, outcome.result.copy(debug = rule.debug))
+                            return
+                        }
+                        ModelOutcome.NotMatched -> {
+                            finish(requestId, callback, fallback(rule, retrieved, "API 判断题库没有可靠答案"))
+                            return
+                        }
                     }
-                    ModelOutcome.NotMatched -> {
-                        finish(requestId, callback, fallback(rule, retrieval, "API 判断题库没有可靠答案"))
-                        return
-                    }
+                } catch (error: Throwable) {
+                    failureReason = "API 失败：${error.message ?: "请求异常"}"
                 }
-            } catch (error: Exception) {
-                failureReason = "API 失败：${error.message ?: "请求异常"}"
             }
-        }
 
-        val detail = when {
-            failureReason.isBlank() -> "未命中高置信规则答案"
-            else -> failureReason
+            val detail = failureReason.ifBlank { "未命中高置信规则答案" }
+            finish(requestId, callback, fallback(rule, retrieved, detail))
+        } catch (error: Throwable) {
+            val reason = error.message ?: error.javaClass.simpleName
+            finish(requestId, callback, fallback(rule, retrieval, "查题失败：$reason"))
+        } finally {
+            scheduleIdleRelease()
         }
-        rule = fallback(rule, retrieval, detail)
-        finish(requestId, callback, rule)
     }
 
-    private fun <T> withTimeout(block: () -> T): T {
+    /** Releases the native model when idle, unless performance mode keeps it resident. */
+    private fun scheduleIdleRelease() {
+        if (settings.perfMode) return
+        idleTask?.cancel(false)
+        idleTask = try {
+            idleExecutor.schedule({
+                if (activeRequest == null && !settings.perfMode && !LlmRuntime.isGenerating) {
+                    releaseLocalModel()
+                }
+            }, IDLE_RELEASE_SECONDS, TimeUnit.SECONDS)
+        } catch (error: RejectedExecutionException) {
+            null
+        }
+    }
+
+    private fun releaseLocalModel() {
+        runCatching { local?.close() }
+    }
+
+    /** Keeps the floating panel informed while a cold model load or a long generation runs. */
+    private fun startStageTicker(requestId: String, label: String, callback: Callback): Runnable {
+        val start = SystemClock.elapsedRealtime()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isActive(requestId)) return
+                val seconds = (SystemClock.elapsedRealtime() - start) / 1000
+                callback.onStage(requestId, "$label（${seconds} 秒）")
+                main.postDelayed(this, 2000)
+            }
+        }
+        main.post(runnable)
+        return runnable
+    }
+
+    private fun <T> withTimeout(seconds: Long, block: () -> T): T {
         val future = inferenceExecutor.submit(Callable { block() })
         try {
-            return future.get(28, TimeUnit.SECONDS)
+            return future.get(seconds, TimeUnit.SECONDS)
         } catch (timeout: TimeoutException) {
             future.cancel(true)
             local?.cancel()
             throw IllegalStateException("推理超时，请重试")
+        } catch (error: ExecutionException) {
+            val cause = error.cause
+            if (cause is Exception) throw cause
+            throw IllegalStateException(cause?.message ?: "本地推理失败")
         } finally {
             if (future.isDone) future.cancel(true)
         }
@@ -163,10 +241,14 @@ class AnswerEngine(context: Context, private val bank: QuestionBank) {
 
     private fun fallback(
         rule: AnalysisResult,
-        retrieval: Retrieval,
+        retrieval: Retrieval?,
         reason: String
     ): AnalysisResult {
-        val candidates = if (rule.candidates.isNotEmpty()) rule.candidates.take(2) else retrieval.candidates.take(2)
+        val candidates = if (rule.candidates.isNotEmpty()) {
+            rule.candidates.take(2)
+        } else {
+            retrieval?.candidates.orEmpty().take(2)
+        }
         val hasCandidates = candidates.isNotEmpty()
         val status = if (rule.status == MatchStatus.NONE && hasCandidates) {
             MatchStatus.UNCERTAIN
@@ -326,4 +408,11 @@ class AnswerEngine(context: Context, private val bank: QuestionBank) {
     }
 
     private fun normalize(text: String): String = text.lowercase().filter { it.isLetterOrDigit() }
+
+    private companion object {
+        const val COLD_TIMEOUT_SECONDS = 120L
+        const val WARM_TIMEOUT_SECONDS = 60L
+        const val API_TIMEOUT_SECONDS = 30L
+        const val IDLE_RELEASE_SECONDS = 90L
+    }
 }
