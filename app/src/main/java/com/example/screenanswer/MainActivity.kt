@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -22,12 +23,11 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
@@ -39,20 +39,13 @@ import java.util.Locale
 class MainActivity : Activity() {
 
     private lateinit var bank: QuestionBank
-    private lateinit var headerView: View
     private lateinit var statusView: TextView
+    private lateinit var emptyView: TextView
+    private lateinit var listContainer: LinearLayout
     private lateinit var searchView: EditText
     private lateinit var answerEngine: AnswerEngine
     private lateinit var modelManager: ModelManager
     private lateinit var appSettings: AppSettings
-    private lateinit var adapter: BankAdapter
-    private lateinit var rvRoot: RecyclerView
-    private lateinit var selectionBar: LinearLayout
-    private lateinit var selectedCountView: TextView
-    private lateinit var typeFilterBar: LinearLayout
-    private lateinit var sourceFilterBar: LinearLayout
-    private lateinit var categoryFilterBar: LinearLayout
-    private val selectedQuestions = linkedSetOf<Question>()
     private val expandedSources = linkedSetOf<String>()
     private val expandedCategories = linkedSetOf<String>()
     private val categoryVisible = HashMap<String, Int>()
@@ -72,42 +65,26 @@ class MainActivity : Activity() {
         answerEngine = AnswerEngine(this, bank)
         modelManager = ModelManager(this)
         appSettings = AppSettings(this)
-
-        headerView = layoutInflater.inflate(R.layout.item_bank_header, null, false)
-        statusView = headerView.findViewById(R.id.tv_status)
-        searchView = headerView.findViewById(R.id.et_search)
-        typeFilterBar = headerView.findViewById(R.id.ll_type_filter)
-        sourceFilterBar = headerView.findViewById(R.id.ll_source_filter)
-        categoryFilterBar = headerView.findViewById(R.id.ll_category_filter)
-        selectionBar = findViewById(R.id.bar_selection)
-        selectedCountView = findViewById(R.id.tv_selected)
-
-        headerView.findViewById<Button>(R.id.btn_start).setOnClickListener { startCaptureFlow() }
-        headerView.findViewById<Button>(R.id.btn_import).setOnClickListener { pickImport() }
-        headerView.findViewById<Button>(R.id.btn_clear).setOnClickListener { confirmClear() }
-        headerView.findViewById<Button>(R.id.btn_gallery).setOnClickListener { pickImage() }
-        headerView.findViewById<Button>(R.id.btn_paste).setOnClickListener { showPasteDialog() }
-        headerView.findViewById<Button>(R.id.btn_model_manage).setOnClickListener {
+        statusView = findViewById(R.id.tv_status)
+        emptyView = findViewById(R.id.tv_empty)
+        listContainer = findViewById(R.id.list_container)
+        searchView = findViewById(R.id.et_search)
+        findViewById<Button>(R.id.btn_start).setOnClickListener { startCaptureFlow() }
+        findViewById<Button>(R.id.btn_import).setOnClickListener { pickImport() }
+        findViewById<Button>(R.id.btn_clear).setOnClickListener { confirmClear() }
+        findViewById<Button>(R.id.btn_gallery).setOnClickListener { pickImage() }
+        findViewById<Button>(R.id.btn_paste).setOnClickListener { showPasteDialog() }
+        findViewById<Button>(R.id.btn_model_manage).setOnClickListener {
             startActivity(Intent(this, ModelManagerActivity::class.java))
         }
-        headerView.findViewById<Button>(R.id.btn_api_settings).setOnClickListener { showApiSettings() }
-
-        rvRoot = findViewById(R.id.rv_root)
-        adapter = BankAdapter(headerView, listListener)
-        rvRoot.layoutManager = LinearLayoutManager(this)
-        rvRoot.adapter = adapter
-
-        findViewById<TextView>(R.id.btn_sel_cancel).setOnClickListener { exitSelection() }
-        findViewById<TextView>(R.id.btn_sel_delete).setOnClickListener { confirmBatchDelete() }
-        findViewById<TextView>(R.id.btn_sel_move).setOnClickListener { showMoveCategoryDialog() }
-
+        findViewById<Button>(R.id.btn_api_settings).setOnClickListener { showApiSettings() }
         renderModelStatus()
 
         searchView.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                rebuildRows()
+                renderList()
             }
         })
 
@@ -148,7 +125,7 @@ class MainActivity : Activity() {
         } else {
             "按需加载：规则未命中时加载，闲置 90 秒自动释放"
         }
-        headerView.findViewById<TextView>(R.id.tv_model).text = buildString {
+        findViewById<TextView>(R.id.tv_model).text = buildString {
             append(modelManager.modelStatus())
             append("\n").append(mode)
             append("\n建议内存：1.5B Q4 至少 3GB，4GB 以上更稳妥。")
@@ -199,8 +176,7 @@ class MainActivity : Activity() {
     private fun renderAll() {
         ensureDefaultExpansion()
         renderStatus()
-        renderFilters()
-        rebuildRows()
+        renderList()
     }
 
     private fun renderStatus() {
@@ -210,7 +186,7 @@ class MainActivity : Activity() {
             val sources = bank.sources()
             val categories = sources.sumOf { it.categories.size }
             "题库：${bank.size()} 题 · ${sources.size} 个来源 · $categories 个分类\n" +
-                "点分组展开/收起；长按题目可多选（批量移动 / 删除），长按分组可删除整个来源。"
+                "点分组展开/收起，长按分组可删除整个来源。"
         }
     }
 
@@ -223,225 +199,396 @@ class MainActivity : Activity() {
 
     private fun catKey(source: String, category: String) = "$source\u0000$category"
 
-    private fun renderFilters() {
-        fillChips(
-            typeFilterBar,
-            listOf(
-                ChipSpec("全部", typeFilter == null) { typeFilter = null; renderFilters(); rebuildRows() },
-                ChipSpec("单选", typeFilter == "single") { typeFilter = "single"; renderFilters(); rebuildRows() },
-                ChipSpec("多选", typeFilter == "multiple") { typeFilter = "multiple"; renderFilters(); rebuildRows() },
-                ChipSpec("填空", typeFilter == "blank") { typeFilter = "blank"; renderFilters(); rebuildRows() }
-            )
-        )
-        fillChips(
-            sourceFilterBar,
-            listOf(
-                ChipSpec("全部", sourceFilter == null) {
-                    sourceFilter = null
-                    categoryFilter = null
-                    renderFilters()
-                    rebuildRows()
-                }
-            ) + bank.sources().map { source ->
-                ChipSpec(shorten(source.name), sourceFilter == source.name) {
-                    sourceFilter = source.name
-                    categoryFilter = null
-                    renderFilters()
-                    rebuildRows()
-                }
-            }
-        )
-        fillChips(
-            categoryFilterBar,
-            listOf(
-                ChipSpec("全部", categoryFilter == null) { categoryFilter = null; renderFilters(); rebuildRows() }
-            ) + bank.allCategories().map { category ->
-                ChipSpec(shorten(category), categoryFilter == category) {
-                    categoryFilter = category
-                    renderFilters()
-                    rebuildRows()
-                }
-            }
-        )
-    }
+    private fun renderList() {
+        listContainer.removeAllViews()
+        emptyView.visibility = if (bank.isEmpty()) View.VISIBLE else View.GONE
+        if (bank.isEmpty()) return
 
-    private data class ChipSpec(val label: String, val selected: Boolean, val onClick: () -> Unit)
-
-    private fun fillChips(container: LinearLayout, specs: List<ChipSpec>) {
-        container.removeAllViews()
-        specs.forEach { spec -> container.addView(chipView(spec)) }
-    }
-
-    private fun chipView(spec: ChipSpec): TextView = TextView(this).apply {
-        text = spec.label
-        textSize = 12f
-        setTextColor(Color.parseColor(if (spec.selected) "#FFFFFF" else "#444444"))
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(14).toFloat()
-            setColor(Color.parseColor(if (spec.selected) "#137333" else "#FFFFFF"))
-            setStroke(dp(1), Color.parseColor("#E3E5E8"))
-        }
-        setPadding(dp(12), dp(6), dp(12), dp(6))
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(6) }
-        setOnClickListener { spec.onClick() }
-    }
-
-    private fun shorten(name: String, limit: Int = 10): String =
-        if (name.length <= limit) name else name.take(limit) + "…"
-
-    private fun rebuildRows() {
+        listContainer.addView(buildFilterBar())
         val query = searchView.text.toString().trim()
         val filtered = bank.filter(query, sourceFilter, typeFilter, categoryFilter)
-        val rows = mutableListOf<BankRow>(BankRow.Header)
-        if (bank.isEmpty()) {
-            rows.add(BankRow.EmptyRow("题库为空，请先导入 CSV / TXT 题库"))
-            finishRows(rows)
-            return
-        }
         if (filtered.isEmpty()) {
-            rows.add(BankRow.EmptyRow("没有匹配的题目"))
-            finishRows(rows)
+            listContainer.addView(hintText("没有匹配的题目"))
             return
         }
+
         val searching = query.isNotEmpty() || typeFilter != null || categoryFilter != null
         val bySource = filtered.groupBy { it.second.source.ifBlank { "未分组题库" } }
         bank.sources().forEach { source ->
             val entries = bySource[source.name] ?: return@forEach
             val expanded = searching || expandedSources.contains(source.name)
-            rows.add(BankRow.SourceRow(source, expanded))
+            listContainer.addView(buildSourceHeader(source, expanded))
             if (!expanded) return@forEach
             val byCategory = entries.groupBy {
-                it.second.category.ifBlank { BankAdapter.typeName(it.second.type) }
+                it.second.category.ifBlank { typeName(it.second.type) }
             }
             source.categories.forEach { category ->
                 val items = byCategory[category.name] ?: return@forEach
                 val key = catKey(source.name, category.name)
                 val categoryExpanded = searching || expandedCategories.contains(key)
-                rows.add(BankRow.CategoryRow(source.name, category.name, items.size, categoryExpanded))
+                listContainer.addView(
+                    buildCategoryHeader(source.name, category.name, items.size, categoryExpanded)
+                )
                 if (!categoryExpanded) return@forEach
-                val limit = if (searching) Int.MAX_VALUE else (categoryVisible[key] ?: PAGE_SIZE)
+                val limit = if (searching) SEARCH_LIMIT else (categoryVisible[key] ?: PAGE_SIZE)
                 items.take(limit).forEach { (number, question) ->
-                    rows.add(
-                        BankRow.QuestionRow(
-                            number,
-                            question,
-                            question in selectedQuestions,
-                            selectedQuestions.isNotEmpty()
-                        )
-                    )
+                    listContainer.addView(buildQuestionCard(number, question))
                 }
                 if (items.size > limit) {
-                    rows.add(BankRow.MoreRow(source.name, category.name, items.size - limit))
+                    listContainer.addView(
+                        buildMoreRow(source.name, category.name, items.size - limit)
+                    )
                 }
             }
         }
-        finishRows(rows)
-    }
 
-    private fun finishRows(rows: List<BankRow>) {
-        adapter.submit(rows)
-        updateSelectionBar()
         val target = pendingScrollSource
         if (target != null) {
             pendingScrollSource = null
-            val index = rows.indexOfFirst { it is BankRow.SourceRow && it.source.name == target }
-            if (index >= 0) {
-                rvRoot.post {
-                    (rvRoot.layoutManager as? LinearLayoutManager)
-                        ?.scrollToPositionWithOffset(index, 0)
-                }
+            val header = listContainer.findViewWithTag<View>("source:$target")
+            header?.post {
+                header.requestRectangleOnScreen(
+                    Rect(0, 0, header.width, header.height), false
+                )
             }
         }
     }
 
-    private fun updateSelectionBar() {
-        val active = selectedQuestions.isNotEmpty()
-        selectionBar.visibility = if (active) View.VISIBLE else View.GONE
-        selectedCountView.text = "已选 ${selectedQuestions.size} 题"
+    private fun buildFilterBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = marginParams(bottom = 4)
+        }
+        val sourceItems = listOf(
+            FilterItem("全部", sourceFilter == null) {
+                sourceFilter = null
+                categoryFilter = null
+                renderList()
+            }
+        ) + bank.sources().map { source ->
+            FilterItem(shorten(source.name), sourceFilter == source.name) {
+                sourceFilter = source.name
+                categoryFilter = null
+                renderList()
+            }
+        }
+        bar.addView(filterRow("来源", sourceItems))
+        bar.addView(
+            filterRow(
+                "题型",
+                listOf(
+                    FilterItem("全部", typeFilter == null) { typeFilter = null; renderList() },
+                    FilterItem("单选", typeFilter == "single") { typeFilter = "single"; renderList() },
+                    FilterItem("多选", typeFilter == "multiple") { typeFilter = "multiple"; renderList() },
+                    FilterItem("填空", typeFilter == "blank") { typeFilter = "blank"; renderList() }
+                )
+            )
+        )
+        val categoryItems = listOf(
+            FilterItem("全部", categoryFilter == null) {
+                categoryFilter = null
+                renderList()
+            }
+        ) + bank.allCategories().map { category ->
+            FilterItem(shorten(category), categoryFilter == category) {
+                categoryFilter = category
+                renderList()
+            }
+        }
+        bar.addView(filterRow("分类", categoryItems))
+        return bar
     }
 
-    private val listListener = object : BankAdapter.Listener {
-        override fun onToggleSource(source: String) {
-            if (!expandedSources.remove(source)) {
-                expandedSources.add(source)
-                val first = bank.sources()
-                    .firstOrNull { it.name == source }
-                    ?.categories?.firstOrNull()?.name
-                if (first != null &&
-                    expandedCategories.none { it.startsWith("$source\u0000") }
-                ) {
-                    expandedCategories.add(catKey(source, first))
+    private data class FilterItem(val label: String, val selected: Boolean, val onClick: () -> Unit)
+
+    private fun filterRow(label: String, items: List<FilterItem>): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 11f
+            setTextColor(Color.parseColor("#888888"))
+            width = dp(30)
+        })
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        items.forEach { item -> chips.addView(chipView(item)) }
+        scroll.addView(chips, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        row.addView(scroll)
+        return row
+    }
+
+    private fun chipView(item: FilterItem): TextView = TextView(this).apply {
+        text = item.label
+        textSize = 12f
+        setTextColor(Color.parseColor(if (item.selected) "#FFFFFF" else "#444444"))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(13).toFloat()
+            setColor(Color.parseColor(if (item.selected) "#137333" else "#FFFFFF"))
+            setStroke(dp(1), Color.parseColor("#E3E5E8"))
+        }
+        setPadding(dp(11), dp(5), dp(11), dp(5))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) }
+        setOnClickListener { item.onClick() }
+    }
+
+    private fun buildSourceHeader(source: BankSource, expanded: Boolean): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.WHITE, 12)
+            setPadding(dp(14), dp(11), dp(12), dp(11))
+            layoutParams = marginParams(top = 6, bottom = 6)
+            tag = "source:${source.name}"
+            setOnClickListener { toggleSource(source.name) }
+            setOnLongClickListener { showSourceMenu(source); true }
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(TextView(this).apply {
+            text = source.name
+            setTextColor(Color.parseColor("#111111"))
+            textSize = 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        texts.addView(TextView(this).apply {
+            text = buildString {
+                append("${source.count} 题 · ${source.categories.size} 个分类")
+                if (source.importedAt > 0) append(" · ${formatTime(source.importedAt)}")
+            }
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 12f
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(texts)
+        row.addView(TextView(this).apply {
+            text = if (expanded) "▾" else "▸"
+            setTextColor(Color.parseColor("#999999"))
+            textSize = 16f
+            setPadding(dp(8), 0, 0, 0)
+        })
+        return row
+    }
+
+    private fun buildCategoryHeader(
+        source: String,
+        category: String,
+        count: Int,
+        expanded: Boolean
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#EFF1F4"), 8)
+            setPadding(dp(22), dp(8), dp(12), dp(8))
+            layoutParams = marginParams(bottom = 6)
+            setOnClickListener { toggleCategory(source, category) }
+            setOnLongClickListener { showCategoryMenu(source, category, count); true }
+        }
+        row.addView(TextView(this).apply {
+            text = category
+            setTextColor(Color.parseColor("#333333"))
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(TextView(this).apply {
+            text = "$count 题"
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 12f
+        })
+        row.addView(TextView(this).apply {
+            text = if (expanded) "▾" else "▸"
+            setTextColor(Color.parseColor("#999999"))
+            textSize = 13f
+            setPadding(dp(6), 0, 0, 0)
+        })
+        return row
+    }
+
+    private fun buildQuestionCard(number: Int, question: Question): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.WHITE, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            layoutParams = marginParams(bottom = 8)
+        }
+        row.addView(TextView(this).apply {
+            text = "#$number · ${typeName(question.type)} · " +
+                "${question.source.ifBlank { "未分组" }} / ${question.category.ifBlank { "未分类" }}"
+            setTextColor(Color.parseColor("#888888"))
+            textSize = 11f
+        })
+        row.addView(TextView(this).apply {
+            text = question.question
+            setTextColor(Color.parseColor("#111111"))
+            textSize = 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(5), 0, dp(4))
+        })
+        question.options.forEachIndexed { index, option ->
+            val letter = ('A' + index).toString()
+            row.addView(TextView(this).apply {
+                text = "$letter. $option"
+                textSize = 14f
+                setTextColor(
+                    if (question.answer.contains(letter)) {
+                        Color.parseColor("#137333")
+                    } else {
+                        Color.parseColor("#444444")
+                    }
+                )
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
+        row.addView(TextView(this).apply {
+            text = if (question.type == "blank") {
+                "答案：${question.answer}"
+            } else {
+                val detail = question.answer.toList().joinToString("  ") { letter ->
+                    val text = question.options.getOrNull(letter - 'A').orEmpty()
+                    if (text.isBlank()) letter.toString() else "$letter. $text"
+                }
+                "答案：${question.answer}  $detail"
+            }
+            setTextColor(Color.parseColor("#137333"))
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(7), 0, 0)
+        })
+        val tagText = (question.tags.ifEmpty { question.keywords }).joinToString("、")
+        if (tagText.isNotBlank()) {
+            row.addView(TextView(this).apply {
+                text = "标签：$tagText"
+                setTextColor(Color.parseColor("#999999"))
+                textSize = 11f
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(6), 0, 0)
+        }
+        actions.addView(TextView(this).apply {
+            text = "改答案"
+            textSize = 13f
+            setTextColor(Color.parseColor("#137333"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener { editAnswer(question) }
+        })
+        actions.addView(TextView(this).apply {
+            text = "删除"
+            textSize = 13f
+            setTextColor(Color.parseColor("#C5221F"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener { confirmDelete(question) }
+        })
+        row.addView(actions)
+        return row
+    }
+
+    private fun buildMoreRow(source: String, category: String, remaining: Int): View =
+        TextView(this).apply {
+            text = "还有 $remaining 题，点击加载更多"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#137333"))
+            background = rounded(Color.WHITE, 10)
+            setPadding(0, dp(10), 0, dp(10))
+            layoutParams = marginParams(bottom = 8)
+            setOnClickListener {
+                val key = catKey(source, category)
+                categoryVisible[key] = (categoryVisible[key] ?: PAGE_SIZE) + PAGE_SIZE
+                renderList()
+            }
+        }
+
+    private fun hintText(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.parseColor("#999999"))
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setPadding(0, dp(20), 0, dp(20))
+    }
+
+    private fun marginParams(top: Int = 0, bottom: Int = 8): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+
+    private fun toggleSource(source: String) {
+        if (!expandedSources.remove(source)) {
+            expandedSources.add(source)
+            val first = bank.sources()
+                .firstOrNull { it.name == source }
+                ?.categories?.firstOrNull()?.name
+            if (first != null && expandedCategories.none { it.startsWith("$source\u0000") }) {
+                expandedCategories.add(catKey(source, first))
+            }
+        }
+        renderList()
+    }
+
+    private fun toggleCategory(source: String, category: String) {
+        val key = catKey(source, category)
+        if (!expandedCategories.remove(key)) expandedCategories.add(key)
+        renderList()
+    }
+
+    private fun showSourceMenu(source: BankSource) {
+        AlertDialog.Builder(this)
+            .setTitle(source.name)
+            .setItems(
+                arrayOf(
+                    if (expandedSources.contains(source.name)) "收起该来源" else "展开该来源",
+                    "删除该来源（${source.count} 题）"
+                )
+            ) { _, which ->
+                if (which == 0) {
+                    toggleSource(source.name)
+                } else {
+                    confirmDeleteSource(source)
                 }
             }
-            rebuildRows()
-        }
+            .show()
+    }
 
-        override fun onToggleCategory(source: String, category: String) {
-            val key = catKey(source, category)
-            if (!expandedCategories.remove(key)) expandedCategories.add(key)
-            rebuildRows()
-        }
-
-        override fun onLoadMore(source: String, category: String) {
-            val key = catKey(source, category)
-            categoryVisible[key] = (categoryVisible[key] ?: PAGE_SIZE) + PAGE_SIZE
-            rebuildRows()
-        }
-
-        override fun onSourceLongPress(source: BankSource) {
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle(source.name)
-                .setItems(
-                    arrayOf(
-                        if (expandedSources.contains(source.name)) "收起该来源" else "展开该来源",
-                        "删除该来源（${source.count} 题）"
-                    )
-                ) { _, which ->
-                    if (which == 0) {
-                        onToggleSource(source.name)
-                    } else {
-                        confirmDeleteSource(source)
-                    }
+    private fun showCategoryMenu(source: String, category: String, count: Int) {
+        AlertDialog.Builder(this)
+            .setTitle(category)
+            .setItems(
+                arrayOf(
+                    if (expandedCategories.contains(catKey(source, category))) "收起该分类" else "展开该分类",
+                    "清空该分类（$count 题）"
+                )
+            ) { _, which ->
+                if (which == 0) {
+                    toggleCategory(source, category)
+                } else {
+                    confirmClearCategory(source, category, count)
                 }
-                .show()
-        }
-
-        override fun onCategoryLongPress(source: String, category: String) {
-            val count = bank.countBySourceAndCategory(source, category)
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle(category)
-                .setItems(arrayOf(if (expandedCategories.contains(catKey(source, category))) "收起该分类" else "展开该分类", "清空该分类（$count 题）")) { _, which ->
-                    if (which == 0) {
-                        onToggleCategory(source, category)
-                    } else {
-                        confirmClearCategory(source, category, count)
-                    }
-                }
-                .show()
-        }
-
-        override fun onQuestionTap(question: Question) {
-            if (question in selectedQuestions) selectedQuestions.remove(question)
-            else selectedQuestions.add(question)
-            rebuildRows()
-        }
-
-        override fun onQuestionLongPress(question: Question) {
-            if (question !in selectedQuestions) selectedQuestions.add(question)
-            rebuildRows()
-        }
-
-        override fun onEditAnswer(question: Question) {
-            editAnswer(question)
-        }
-
-        override fun onDeleteQuestion(question: Question) {
-            confirmDelete(question)
-        }
+            }
+            .show()
     }
 
     private fun confirmDeleteSource(source: BankSource) {
@@ -453,7 +600,6 @@ class MainActivity : Activity() {
                 expandedSources.remove(source.name)
                 expandedCategories.removeAll { it.startsWith("${source.name}\u0000") }
                 if (sourceFilter == source.name) sourceFilter = null
-                selectedQuestions.clear()
                 renderAll()
             }
             .setNegativeButton("取消", null)
@@ -466,77 +612,17 @@ class MainActivity : Activity() {
             .setMessage("将删除「$category」下的 $count 道题，且不可恢复。")
             .setPositiveButton("清空") { _, _ ->
                 bank.clearCategory(source, category)
-                selectedQuestions.clear()
                 renderAll()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun exitSelection() {
-        selectedQuestions.clear()
-        rebuildRows()
-    }
+    private fun shorten(name: String, limit: Int = 8): String =
+        if (name.length <= limit) name else name.take(limit) + "…"
 
-    private fun confirmBatchDelete() {
-        val count = selectedQuestions.size
-        if (count == 0) return
-        AlertDialog.Builder(this)
-            .setTitle("批量删除")
-            .setMessage("将删除选中的 $count 道题，且不可恢复。")
-            .setPositiveButton("删除") { _, _ ->
-                val removed = bank.deleteAll(selectedQuestions)
-                selectedQuestions.clear()
-                renderAll()
-                toast("已删除 $removed 题")
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showMoveCategoryDialog() {
-        if (selectedQuestions.isEmpty()) return
-        val existing = bank.allCategories()
-        val items = (existing + "新建分类…").toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("移动 ${selectedQuestions.size} 题到分类")
-            .setItems(items) { _, which ->
-                if (which < existing.size) {
-                    applyMove(existing[which])
-                } else {
-                    promptNewCategory()
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun promptNewCategory() {
-        val input = EditText(this).apply {
-            hint = "例如：第一章 马克思主义基本原理"
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("新建分类")
-            .setView(box)
-            .setPositiveButton("移动") { _, _ ->
-                applyMove(input.text.toString())
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun applyMove(category: String) {
-        val moved = bank.moveAll(selectedQuestions, category)
-        selectedQuestions.clear()
-        renderAll()
-        toast(if (moved > 0) "已移动 $moved 题到「$category」" else "分类名为空，未移动")
-    }
+    private fun formatTime(time: Long): String =
+        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(time))
 
     private fun confirmDelete(question: Question) {
         AlertDialog.Builder(this)
@@ -544,7 +630,6 @@ class MainActivity : Activity() {
             .setMessage(question.question)
             .setPositiveButton("删除") { _, _ ->
                 bank.delete(question)
-                selectedQuestions.remove(question)
                 renderAll()
             }
             .setNegativeButton("取消", null)
@@ -689,7 +774,7 @@ class MainActivity : Activity() {
             .setPositiveButton("定位到该分组") { _, _ ->
                 if (result.success > 0) {
                     pendingScrollSource = result.source
-                    rebuildRows()
+                    renderList()
                 }
             }
             .setNegativeButton("好", null)
@@ -929,5 +1014,6 @@ class MainActivity : Activity() {
         private const val REQUEST_GALLERY = 11
         private const val REQUEST_IMPORT = 12
         private const val PAGE_SIZE = 20
+        private const val SEARCH_LIMIT = 60
     }
 }
