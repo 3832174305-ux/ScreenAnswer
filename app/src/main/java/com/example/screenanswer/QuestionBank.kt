@@ -4,6 +4,8 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.math.ln
 
 data class Question(
@@ -12,7 +14,13 @@ data class Question(
     val options: List<String>,
     val answer: String,
     val explanation: String = "",
-    val keywords: List<String> = emptyList()
+    val keywords: List<String> = emptyList(),
+    /** Source document the question was imported from. */
+    val source: String = "",
+    /** Chapter / module inside the source document. */
+    val category: String = "",
+    /** Display tags extracted from the stem, also searchable. */
+    val tags: List<String> = emptyList()
 ) {
     fun answerTexts(): List<String> {
         if (type == "blank") return listOf(answer)
@@ -22,6 +30,15 @@ data class Question(
         return texts.ifEmpty { listOf(answer) }
     }
 }
+
+data class CategoryCount(val name: String, val count: Int)
+
+data class BankSource(
+    val name: String,
+    val importedAt: Long,
+    val count: Int,
+    val categories: List<CategoryCount>
+)
 
 data class Candidate(val question: Question, val score: Double, val number: Int = 0)
 
@@ -39,7 +56,13 @@ data class AnalysisResult(
     val screenOptions: Map<String, String> = emptyMap()
 )
 
-data class ImportResult(val success: Int, val skipped: Int, val total: Int)
+data class ImportResult(
+    val success: Int,
+    val skipped: Int,
+    val total: Int,
+    val source: String = "",
+    val categories: Int = 0
+)
 
 data class Retrieval(
     val question: String,
@@ -52,6 +75,8 @@ class QuestionBank(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("question_bank", Context.MODE_PRIVATE)
     private val file = File(app.filesDir, "questions.json")
+    private val sourceFile = File(app.filesDir, "bank_sources.json")
+    private val sourceIndex = linkedMapOf<String, Long>()
     private val questions = mutableListOf<Question>()
     private val keywordCache = HashMap<String, Set<String>>()
     private val gramCache = HashMap<String, Set<String>>()
@@ -81,6 +106,9 @@ class QuestionBank(context: Context) {
         var success = 0
         var skipped = 0
         var header: List<String>? = null
+        var chapter = ""
+        val now = System.currentTimeMillis()
+        val source = fileName.trim().ifBlank { "题库文档" }
 
         text.lineSequence().forEach { rawLine ->
             val line = rawLine.removePrefix("\uFEFF").trim()
@@ -89,25 +117,150 @@ class QuestionBank(context: Context) {
                 header = splitLine(line)
                 return@forEach
             }
-            val question = parseLine(line, header)
-            if (question == null) {
-                skipped++
-            } else {
-                val existing = questions.indexOfFirst { key(it.question) == key(question.question) }
-                if (existing >= 0) questions[existing] = question else questions.add(question)
-                success++
+            val sectionTitle = chapterTitle(line)
+            if (sectionTitle != null) {
+                chapter = sectionTitle
+                return@forEach
             }
+            val parsed = parseLine(line, header)
+            if (parsed == null) {
+                skipped++
+                return@forEach
+            }
+            val question = parsed.copy(
+                source = source,
+                category = parsed.category.ifBlank { chapter }.ifBlank { defaultCategory(parsed.type) },
+                tags = if (parsed.tags.isEmpty()) autoTags(parsed) else parsed.tags
+            )
+            val existing = questions.indexOfFirst { key(it.question) == key(question.question) }
+            if (existing >= 0) questions[existing] = question else questions.add(question)
+            success++
         }
 
         if (success > 0) {
             invalidateCache()
+            val categories = questions.filter { it.source == source }.map { it.category }.toSet().size
+            sourceIndex[source] = now
             save()
+            saveSources()
             prefs.edit()
-                .putString(KEY_NAME, fileName)
-                .putLong(KEY_TIME, System.currentTimeMillis())
+                .putString(KEY_NAME, source)
+                .putLong(KEY_TIME, now)
                 .apply()
+            return ImportResult(success, skipped, questions.size, source, categories)
         }
-        return ImportResult(success, skipped, questions.size)
+        return ImportResult(success, skipped, questions.size, source, 0)
+    }
+
+    /** Grouped view model for the main screen: source document -> categories -> questions. */
+    fun sources(): List<BankSource> = questions
+        .groupBy { it.source.ifBlank { "未分组题库" } }
+        .map { (name, list) ->
+            BankSource(
+                name = name,
+                importedAt = sourceIndex[name] ?: 0L,
+                count = list.size,
+                categories = list.groupBy { it.category.ifBlank { defaultCategory(it.type) } }
+                    .map { CategoryCount(it.key, it.value.size) }
+                    .sortedWith(compareBy({ CATEGORY_ORDER[it.name] ?: 99 }, { it.name }))
+            )
+        }
+        .sortedWith(compareByDescending<BankSource> { it.importedAt }.thenBy { it.name })
+
+    fun allCategories(): List<String> = sources()
+        .flatMap { source -> source.categories.map { it.name } }
+        .distinct()
+
+    fun filter(
+        query: String,
+        source: String?,
+        type: String?,
+        category: String?
+    ): List<Pair<Int, Question>> {
+        val keyword = query.trim()
+        return questions.withIndex()
+            .filter { (_, item) ->
+                (source == null || item.source == source) &&
+                    (type == null || item.type == type) &&
+                    (category == null || item.category == category) &&
+                    (keyword.isEmpty() || matches(item, keyword))
+            }
+            .map { it.index + 1 to it.value }
+    }
+
+    fun countBySourceAndCategory(source: String, category: String): Int =
+        questions.count { it.source == source && it.category == category }
+
+    fun deleteAll(targets: Collection<Question>): Int {
+        if (targets.isEmpty()) return 0
+        val identity = Collections.newSetFromMap(IdentityHashMap<Question, Boolean>())
+        identity.addAll(targets)
+        val keys = targets.map { key(it.question) }.toSet()
+        val before = questions.size
+        questions.removeAll { it in identity || key(it.question) in keys }
+        val removed = before - questions.size
+        if (removed > 0) {
+            invalidateCache()
+            save()
+        }
+        return removed
+    }
+
+    fun moveAll(targets: Collection<Question>, category: String): Int {
+        val target = category.trim()
+        if (targets.isEmpty() || target.isEmpty()) return 0
+        val identity = Collections.newSetFromMap(IdentityHashMap<Question, Boolean>())
+        identity.addAll(targets)
+        var moved = 0
+        for (index in questions.indices) {
+            val item = questions[index]
+            if (item in identity) {
+                questions[index] = item.copy(category = target)
+                moved++
+            }
+        }
+        if (moved > 0) {
+            invalidateCache()
+            save()
+        }
+        return moved
+    }
+
+    fun clearCategory(source: String, category: String): Int {
+        val before = questions.size
+        questions.removeAll { it.source == source && it.category == category }
+        val removed = before - questions.size
+        if (removed > 0) {
+            invalidateCache()
+            save()
+        }
+        return removed
+    }
+
+    fun clearSource(source: String): Int {
+        val before = questions.size
+        questions.removeAll { it.source == source }
+        val removed = before - questions.size
+        if (removed > 0) {
+            invalidateCache()
+            save()
+            sourceIndex.remove(source)
+            saveSources()
+        }
+        return removed
+    }
+
+    private fun matches(item: Question, keyword: String): Boolean {
+        if (item.question.contains(keyword, true)) return true
+        if (item.options.any { it.contains(keyword, true) }) return true
+        if (item.answer.contains(keyword, true)) return true
+        if (item.answerTexts().any { it.contains(keyword, true) }) return true
+        if (item.tags.any { it.contains(keyword, true) }) return true
+        if (item.keywords.any { it.contains(keyword, true) }) return true
+        if (item.category.contains(keyword, true)) return true
+        if (item.source.contains(keyword, true)) return true
+        if (item.explanation.contains(keyword, true)) return true
+        return false
     }
 
     fun setAnswer(question: Question, rawAnswer: String): Boolean {
@@ -134,6 +287,8 @@ class QuestionBank(context: Context) {
         questions.clear()
         invalidateCache()
         save()
+        sourceIndex.clear()
+        saveSources()
         prefs.edit().clear().apply()
     }
 
@@ -826,6 +981,39 @@ class QuestionBank(context: Context) {
 
     // ---------------------------------------------------------------- import / storage
 
+    /** A chapter / module line inside a TXT or CSV bank, e.g. 第一章 马克思主义基本原理. */
+    private fun chapterTitle(line: String): String? {
+        if (splitLine(line).size >= 2) return null
+        val text = line.trim().trim('#', ' ', '\u3000')
+        if (text.isEmpty() || text.length > 40) return null
+        if (!CHAPTER_LINE.containsMatchIn(text)) return null
+        if (text.contains("题干") || text.contains("答案")) return null
+        return text.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun defaultCategory(type: String): String = when (type) {
+        "single" -> "单选题"
+        "multiple" -> "多选题"
+        else -> "填空题"
+    }
+
+    /** Builds 2~5 searchable tags from explicit keywords or the cleaned stem. */
+    private fun autoTags(question: Question): List<String> {
+        val explicit = question.keywords.filter { it.isNotBlank() }
+        if (explicit.isNotEmpty()) return explicit.distinct().take(5)
+        val picked = linkedSetOf<String>()
+        splitTerms(question.question).forEach { term ->
+            if (picked.size >= 4) return@forEach
+            if (term.length in 2..12 && term !in TAG_STOP) picked.add(term)
+        }
+        if (picked.size < 2) {
+            val core = coreOf(question.question)
+            if (core.length >= 4) picked.add(core.take(4))
+            if (core.length >= 8 && picked.size < 2) picked.add(core.take(6))
+        }
+        return picked.take(5).toList()
+    }
+
     private fun parseLine(line: String, header: List<String>?): Question? {
         val parts = splitLine(line)
         if (parts.size < 2) return null
@@ -845,6 +1033,15 @@ class QuestionBank(context: Context) {
             } else {
                 emptyList()
             }
+            val categoryIndex = header.indexOfFirst {
+                it.contains("章节") || it.contains("分类") || it.contains("模块") || it.contains("类别")
+            }
+            val explanationIndex = header.indexOfFirst {
+                it.contains("解析") || it.contains("解释") || it.contains("说明")
+            }
+            val tagIndex = header.indexOfFirst { it.contains("标签") }
+            val tagText = if (tagIndex >= 0) parts.getOrNull(tagIndex).orEmpty() else ""
+            val tags = if (tagText.isBlank()) keywords else splitKeywords(tagText)
             val options = mutableListOf<String>()
             if (type != "blank") {
                 for (letter in listOf("A", "B", "C", "D", "E")) {
@@ -856,7 +1053,11 @@ class QuestionBank(context: Context) {
                 }
                 while (options.isNotEmpty() && options.last().isEmpty()) options.removeAt(options.size - 1)
             }
-            return buildQuestion(type, questionText, options, answerRaw, keywords)
+            return buildQuestion(type, questionText, options, answerRaw, keywords)?.copy(
+                explanation = if (explanationIndex >= 0) parts.getOrNull(explanationIndex).orEmpty() else "",
+                category = if (categoryIndex >= 0) parts.getOrNull(categoryIndex).orEmpty().trim() else "",
+                tags = tags.distinct()
+            )
         }
 
         val type = mapType(parts[0]) ?: return null
@@ -933,8 +1134,9 @@ class QuestionBank(context: Context) {
     private fun load() {
         questions.clear()
         invalidateCache()
-        if (!file.exists()) return
+        sourceIndex.clear()
         runCatching {
+            if (!file.exists()) return@runCatching
             val array = JSONArray(file.readText())
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
@@ -951,6 +1153,10 @@ class QuestionBank(context: Context) {
                 obj.optJSONArray("keywords")?.let {
                     for (j in 0 until it.length()) keywords.add(it.optString(j).trim())
                 }
+                val tags = mutableListOf<String>()
+                obj.optJSONArray("tags")?.let {
+                    for (j in 0 until it.length()) tags.add(it.optString(j).trim())
+                }
                 questions.add(
                     Question(
                         type,
@@ -958,11 +1164,68 @@ class QuestionBank(context: Context) {
                         options,
                         answer,
                         obj.optString("explanation"),
-                        keywords.filter { it.isNotEmpty() }
+                        keywords.filter { it.isNotEmpty() },
+                        obj.optString("source"),
+                        obj.optString("category"),
+                        tags.filter { it.isNotEmpty() }
                     )
                 )
             }
         }
+        loadSources()
+
+        var migrated = false
+        val legacy = prefs.getString(KEY_NAME, "").orEmpty().ifBlank { "已导入题库" }
+        for (index in questions.indices) {
+            val item = questions[index]
+            var updated = item
+            if (updated.source.isBlank()) {
+                updated = updated.copy(source = legacy)
+                migrated = true
+            }
+            if (updated.category.isBlank()) {
+                updated = updated.copy(category = defaultCategory(updated.type))
+                migrated = true
+            }
+            if (updated.tags.isEmpty()) {
+                val tags = autoTags(updated)
+                if (tags.isNotEmpty()) updated = updated.copy(tags = tags)
+            }
+            if (updated != item) questions[index] = updated
+        }
+        questions.map { it.source }.distinct().forEach { name ->
+            if (!sourceIndex.containsKey(name)) {
+                sourceIndex[name] = if (name == legacy) prefs.getLong(KEY_TIME, 0L) else 0L
+            }
+        }
+        if (migrated) {
+            save()
+            saveSources()
+        }
+    }
+
+    private fun loadSources() {
+        sourceIndex.clear()
+        runCatching {
+            if (!sourceFile.exists()) return@runCatching
+            val array = JSONArray(sourceFile.readText())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val name = obj.optString("name")
+                if (name.isNotBlank()) sourceIndex[name] = obj.optLong("importedAt")
+            }
+        }
+    }
+
+    private fun saveSources() {
+        val array = JSONArray()
+        sourceIndex.forEach { (name, time) ->
+            array.put(JSONObject().apply {
+                put("name", name)
+                put("importedAt", time)
+            })
+        }
+        runCatching { sourceFile.writeText(array.toString()) }
     }
 
     private fun save() {
@@ -975,6 +1238,9 @@ class QuestionBank(context: Context) {
                 put("answer", question.answer)
                 if (question.explanation.isNotEmpty()) put("explanation", question.explanation)
                 if (question.keywords.isNotEmpty()) put("keywords", JSONArray(question.keywords))
+                if (question.source.isNotEmpty()) put("source", question.source)
+                if (question.category.isNotEmpty()) put("category", question.category)
+                if (question.tags.isNotEmpty()) put("tags", JSONArray(question.tags))
             })
         }
         runCatching { file.writeText(array.toString()) }
@@ -999,6 +1265,25 @@ class QuestionBank(context: Context) {
         private const val INFORMATIVE_IDF = 1.2
         private const val KEY_NAME = "file_name"
         private const val KEY_TIME = "imported_at"
+
+        private val CHAPTER_LINE = Regex(
+            "^(?:第[一二三四五六七八九十百\\d]{1,6}[章节讲篇单元]|模块[一二三四五六七八九十\\d]{1,3}|" +
+                "专题[一二三四五六七八九十\\d]{1,3}|单元[一二三四五六七八九十\\d]{1,3}|" +
+                "Chapter\\s*\\d+|Part\\s*\\d+|[一二三四五六七八九十百]{1,3}[、.．]|" +
+                "[【\\[].+[】\\]]|#{1,3}\\s*\\S)"
+        )
+
+        private val CATEGORY_ORDER = mapOf(
+            "单选题" to 0,
+            "多选题" to 1,
+            "填空题" to 2,
+            "判断题" to 3
+        )
+
+        private val TAG_STOP = setOf(
+            "下列", "以下", "哪项", "哪一项", "哪些", "属于", "的是", "关于", "对于",
+            "正确", "错误", "选项", "题目", "应该", "可以", "主要", "基本", "请选择"
+        )
 
         private val OPTION_MARKER = Regex("(?<![A-Za-z0-9])([A-Ea-e])\\s*[.．、,，:：)）]")
         private val SPACED_OPTION = Regex("(?<![A-Za-z0-9])([A-Ea-e])(?=\\s+[\\u4e00-\\u9fa5A-Za-z0-9])")
